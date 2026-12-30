@@ -196,6 +196,11 @@ private:
     connectionClose = false;
   }
 
+  /// True if no byte of the next request has been received yet.
+  public bool atRequestStart() {
+    return state == 0 && buf.length == begin;
+  }
+
   public int load() {
       int result = buf.load();
       if (result == 0 && state != 0) {

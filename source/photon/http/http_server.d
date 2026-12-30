@@ -174,6 +174,8 @@ public abstract class HttpProcessor {
 					if (parser.error.ptr) {
 						throw new Exception("Failed during http parsing: %s".format(parser.error));
 					}
+					// the client dropped the connection between two requests, nothing to report
+					if (parser.atRequestStart && !wouldHaveBlocked()) break L_serving;
 					auto zstr = strerror(errno);
 					throw new Exception("I/O error %s".format(zstr[0..strlen(zstr)]));
 				}
@@ -513,4 +515,60 @@ unittest
 			ofs = m.hit.ptr + m.hit.length - buf.ptr;
 		}
 	});
+}
+
+// A client that drops the connection (TCP reset) after its last complete request is
+// a normal end of a keep-alive connection, but one that drops it in the middle of a request is an error
+unittest
+{
+	import core.thread;
+
+	static class OkProcessor : HttpProcessor {
+		this(Socket sock) { super(sock); }
+
+		override void handle(HttpRequest req) {
+			respondWith("OK", 200, []);
+		}
+	}
+
+	// serve one TCP connection, reset it from the client side and return what run() threw
+	Throwable resetAfter(string request, bool awaitResponse) {
+		auto listener = new TcpSocket();
+		scope(exit) listener.close();
+		listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+		listener.listen(1);
+		auto client = new TcpSocket();
+		client.connect(listener.localAddress);
+		auto conn = listener.accept();
+		scope(exit) conn.close();
+		Throwable failure;
+		auto t = new Thread({
+			try {
+				new OkProcessor(conn).run();
+			}
+			catch(Throwable e) {
+				failure = e;
+			}
+		});
+		t.start();
+		client.send(request);
+		if (awaitResponse) {
+			char[1024] buf;
+			assert(client.receive(buf[]) > 0);
+		} else {
+			Thread.sleep(100.msecs); // let the server read what was sent before it is reset
+		}
+		Linger linger;
+		linger.on = 1;
+		linger.time = 0; // close() sends a reset instead of a FIN
+		client.setOption(SocketOptionLevel.SOCKET, SocketOption.LINGER, linger);
+		client.close();
+		t.join();
+		return failure;
+	}
+
+	auto complete = resetAfter("GET / HTTP/1.1\r\nHost: host\r\n\r\n", true);
+	assert(complete is null, complete.msg);
+	auto partial = resetAfter("GET / HTTP/1.1\r\nHost: host\r\n", false);
+	assert(partial !is null);
 }
